@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import re
 import statistics as st
 from collections import Counter
 from pathlib import Path
 
-from text_clf import LABELS, NaiveBayes, norm_variants, rule_hits, rule_label
+from text_clf import LABELS, NaiveBayes, featurize, norm_variants, rule_hits, rule_label
 
 VARIANTS = ("威", "薇", "帐", "＋v", "+v")
 
@@ -87,6 +88,26 @@ def prf(y_true: list[str], y_pred: list[str]) -> dict:
     return out
 
 
+def attribute(model: NaiveBayes, doc: str, k: int = 5) -> list[tuple]:
+    """把 logprob(solicit) - logprob(safe) 拆到每个 gram 上，取推动 SOLICIT 最强的 k 个。
+
+    和 = 两类的对数后验差，所以这些 gram 就是"模型看到的理由"，不是我的猜测。
+    """
+    f = featurize(doc)
+    n_tok = max(1, sum(f.values()))
+    out = []
+    for g, c in f.items():
+        cs, cl = model.counts["safe"].get(g, 0), model.counts["solicit"].get(g, 0)
+        if cs == 0 and cl == 0:
+            continue   # 两类都没见过：差值只来自分母，不是"理由"，不进榜
+        p_sol = math.log((model.counts["solicit"].get(g, 0) + model.alpha) / model._denom("solicit"))
+        p_safe = math.log((model.counts["safe"].get(g, 0) + model.alpha) / model._denom("safe"))
+        w = c * (p_sol - p_safe)
+        out.append((w if model.score == "sum" else w / n_tok, g, cs, cl))
+    out.sort(reverse=True)
+    return out[:k]
+
+
 def show(name: str, m: dict, note: str = "") -> None:
     s = " | ".join(
         f"{l.upper()} P={m[l]['P']:.3f} R={m[l]['R']:.3f} F1={m[l]['F1']:.3f}" for l in LABELS
@@ -101,6 +122,9 @@ def main() -> None:
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=20261216)
     ap.add_argument("--out", default="data/report_m3.json")
+    ap.add_argument("--score", choices=["sum", "avg"], default="sum",
+                    help="sum=经典 MNB（旧口径）；avg=按本文 token 数归一（对照实验）")
+    ap.add_argument("--explain", type=int, default=0, help="归因前 N 个误判样本（打印推动 SOLICIT 的 gram）")
     args = ap.parse_args()
 
     path = Path(args.file)
@@ -120,6 +144,7 @@ def main() -> None:
           f"safe={y_true.count('safe')} solicit={y_true.count('solicit')} "
           f"variant={sum(variant)} groups={len(set(group_key(g) for g in gt))}")
     fold_sizes = [folds.count(i) for i in range(args.folds)]
+    print(f"score={args.score}")
     print(f"folds={args.folds} sizes={fold_sizes}（按尾句指纹分组，同话术不跨折）")
 
     # ---- 规则臂：不需要训练，先跑 ----
@@ -135,14 +160,16 @@ def main() -> None:
     nb_ocr = ["?"] * len(rows)
     nb_p_gt = [0.0] * len(rows)
     contam = [0.0] * len(rows)
+    models: dict[int, NaiveBayes] = {}
     for f in range(args.folds):
         tr = [i for i, x in enumerate(folds) if x != f]
         te = [i for i, x in enumerate(folds) if x == f]
         if not te:
             continue
         # 归一化后再训练/预测：让 NB 和规则臂拿到同样的信息，差只来自「模型 vs 规则」
-        model = NaiveBayes().fit([norm_variants(gt[i])[0] for i in tr],
+        model = NaiveBayes(score=args.score).fit([norm_variants(gt[i])[0] for i in tr],
                                  [y_true[i] for i in tr])
+        models[f] = model
         sol_grams: set[str] = set()
         for j in tr:
             if y_true[j] == "solicit":
@@ -228,6 +255,21 @@ def main() -> None:
         "fp_rate": len(fp) / max(1, len(safe_idx)),
         "contam_fp": m_fp, "contam_correct": m_tp,
     }
+
+    # ---- 误判归因：模型到底看到了什么 ----
+    if args.explain:
+        print(f"\n=== 误判归因（前 {args.explain} 个）===")
+        errs = [i for i in range(len(rows)) if nb_gt[i] != y_true[i]]
+        for i in errs[: args.explain]:
+            model = models[folds[i]]
+            print(f"[{y_true[i]}→{nb_gt[i]}] {rows[i]['file']} p_sol={nb_p_gt[i]:.3f} "
+                  f"contam={contam[i]:.3f}")
+            print(f"  gt : {gt[i]}")
+            for w, g, cs, cl in attribute(model, norm_variants(gt[i])[0]):
+                print(f"    {w:+.2f}  {g!r:10s} safe_cnt={cs:<3d} sol_cnt={cl}")
+        print(f"共 {len(errs)} 个误判（假阳 "
+              f"{sum(1 for i in errs if y_true[i]=='safe')} / 假阴 "
+              f"{sum(1 for i in errs if y_true[i]=='solicit')}）")
 
     # ---- 落盘 ----
     report = {

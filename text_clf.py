@@ -86,11 +86,15 @@ def featurize(s: str, nmin: int = 1, nmax: int = 3) -> Counter:
 class NaiveBayes:
     """多项式 NB，log 空间，拉普拉斯平滑。无随机、无第三方依赖。"""
 
-    def __init__(self, alpha: float = 0.5):
+    def __init__(self, alpha: float = 0.5, score: str = "sum"):
+        # score="sum"：经典多项式 NB，log 似然直接相加（旧口径，见 03-pipeline.md §6 的偏置分析）
+        # score="avg"：先除以本文 token 数再比 —— 长度归一，避免长文档累积偏移
         self.alpha = alpha
+        self.score = score
         self.counts: dict[str, Counter] = {}
         self.totals: dict[str, int] = {}
         self.priors: dict[str, float] = {}
+        self.n_docs: dict[str, int] = {}
         self.vocab: set[str] = set()
 
     def fit(self, docs: list[str], labels: list[str]) -> "NaiveBayes":
@@ -103,19 +107,23 @@ class NaiveBayes:
             self.totals[lab] += sum(f.values())
             self.vocab |= set(f)
         for l in LABELS:
-            self.priors[l] = math.log(max(1e-9, sum(1 for x in labels if x == l) / n))
+            self.n_docs[l] = sum(1 for x in labels if x == l)
+            self.priors[l] = math.log(max(1e-9, self.n_docs[l] / n))
         return self
+
+    def _denom(self, label: str) -> float:
+        return self.totals[label] + self.alpha * max(1, len(self.vocab))
 
     def logprob(self, doc: str) -> dict[str, float]:
         f = featurize(doc)
-        total, v = sum(f.values()), max(1, len(self.vocab))
+        n_tok = max(1, sum(f.values()))
         out = {}
         for l in LABELS:
-            lp = self.priors[l]
-            denom = self.totals[l] + self.alpha * v
+            denom = self._denom(l)
+            acc = 0.0
             for g, c in f.items():
-                lp += c * math.log((self.counts[l].get(g, 0) + self.alpha) / denom)
-            out[l] = lp
+                acc += c * math.log((self.counts[l].get(g, 0) + self.alpha) / denom)
+            out[l] = self.priors[l] + (acc if self.score == "sum" else acc / n_tok)
         return out
 
     def predict(self, doc: str) -> tuple[str, float]:
