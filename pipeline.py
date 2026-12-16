@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+M3-2 端到端流水线：图 → OCR → 文本分级，并**把误差拆成几段**
+
+它要回答的不是「F1 是多少」，而是「F1 掉的分是谁造成的」。四条臂：
+
+  A  rule_raw   真值文本 → 规则（不做变体归一）      ← 纯关键词基线的真实水平
+  B  rule_norm  真值文本 → 规则（做变体归一）        ← 归一这一层值多少
+  C  nb_gt      真值文本 → 字符 n-gram NB            ← 分类器本身的泛化
+  D  nb_ocr     OCR 文本 → 同一分类器                ← OCR 误差传导
+
+A→B 的差 = 「拆字/谐音」这一层；C→D 的差 = 「OCR 0.11% 错字」这一层。
+两个差都是**同一批 300 张、同一个划分**，可以直接相减。
+
+切分方式：按「尾句指纹」分组，组为最小单位才能避免同一句话术同时出现在训练和测试里。
+否则同一句「帮刷两单，返你 8 块钱」既被学过又被考过，召回会虚高——这就是 MD-02 的坑。
+
+用法：
+    ./.venv/bin/python pipeline.py                  # 默认读 accurate 档
+    ./.venv/bin/python pipeline.py --file data/ocr_fast.jsonl --tag fast
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import statistics as st
+from collections import Counter
+from pathlib import Path
+
+from text_clf import LABELS, NaiveBayes, norm_variants, rule_hits, rule_label
+
+VARIANTS = ("威", "薇", "帐", "＋v", "+v")
+
+
+def is_variant(text: str) -> bool:
+    """判定这张图是否用了变体写法（拆字/谐音/全角）。只用于分层统计，不参与预测。"""
+    return bool(re.search(r"威\s*信|薇\s*信|转\s*帐|加\s*v|＋\s*v|\+\s*v", text))
+
+
+def group_key(gt: str) -> str:
+    """尾句指纹：gt 的最后 12 个非空白字符。
+
+    build_messages 保证关键信息在最后一条，所以尾句指纹 ≈ 话术模板 id。
+    这是分组切分的依据——同一话术必须整组进同一折。
+    """
+    return "".join(gt.split())[-12:]
+
+
+def make_folds(keys: list[str], k: int, seed: int) -> list[int]:
+    """按组大小贪心装箱：先打散，再大组优先塞进当前最轻的折。
+
+    纯 round-robin 会让折大小从 36 到 86 不等（组大小差异大），
+    训练集规模差一倍，F1 波动就不是模型波动了。
+    """
+    cnt = Counter(keys)
+    uniq = list(cnt)
+    random.Random(seed).shuffle(uniq)
+    uniq.sort(key=lambda g: -cnt[g])
+    load, assign = [0] * k, {}
+    for g in uniq:
+        f = min(range(k), key=lambda i: (load[i], i))
+        assign[g] = f
+        load[f] += cnt[g]
+    return [assign[g] for g in keys]
+
+
+def trigrams(s: str, n: int = 3) -> set[str]:
+    t = "^" + "".join(s.split()) + "$"
+    return {t[i:i + n] for i in range(max(0, len(t) - n + 1))}
+
+
+def prf(y_true: list[str], y_pred: list[str]) -> dict:
+    out = {"n": len(y_true)}
+    for lab in LABELS:
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == lab and p == lab)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != lab and p == lab)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == lab and p != lab)
+        prec = tp / (tp + fp) if tp + fp else 0.0
+        rec = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+        out[lab] = {"tp": tp, "fp": fp, "fn": fn, "P": prec, "R": rec, "F1": f1}
+    out["macro_f1"] = st.mean(out[l]["F1"] for l in LABELS)
+    out["acc"] = sum(1 for t, p in zip(y_true, y_pred) if t == p) / out["n"]
+    return out
+
+
+def show(name: str, m: dict, note: str = "") -> None:
+    s = " | ".join(
+        f"{l.upper()} P={m[l]['P']:.3f} R={m[l]['R']:.3f} F1={m[l]['F1']:.3f}" for l in LABELS
+    )
+    print(f"{name:12s} macro_f1={m['macro_f1']:.4f} acc={m['acc']:.4f}  {s}  {note}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--file", default="data/ocr_accurate.jsonl")
+    ap.add_argument("--tag", default="accurate")
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=20261216)
+    ap.add_argument("--out", default="data/report_m3.json")
+    args = ap.parse_args()
+
+    path = Path(args.file)
+    if not path.exists():
+        raise SystemExit(f"找不到 {path}，先跑 ocr_vision.py")
+    rows = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not rows:
+        raise SystemExit(f"{path} 是空的")
+
+    y_true = [r["label"] for r in rows]
+    gt = [r["gt"] for r in rows]
+    ocr = [r["ocr"] for r in rows]
+    variant = [is_variant(g) for g in gt]
+    folds = make_folds([group_key(g) for g in gt], args.folds, args.seed)
+
+    print(f"file={path} samples={len(rows)} "
+          f"safe={y_true.count('safe')} solicit={y_true.count('solicit')} "
+          f"variant={sum(variant)} groups={len(set(group_key(g) for g in gt))}")
+    fold_sizes = [folds.count(i) for i in range(args.folds)]
+    print(f"folds={args.folds} sizes={fold_sizes}（按尾句指纹分组，同话术不跨折）")
+
+    # ---- 规则臂：不需要训练，先跑 ----
+    pred = {
+        "rule_raw": [rule_label(t, False) for t in gt],
+        "rule_norm": [rule_label(t, True) for t in gt],
+        "rule_raw_on_ocr": [rule_label(t, False) for t in ocr],
+        "rule_norm_on_ocr": [rule_label(t, True) for t in ocr],
+    }
+
+    # ---- NB 臂：out-of-fold 预测，避免自评 ----
+    nb_gt = ["?"] * len(rows)
+    nb_ocr = ["?"] * len(rows)
+    nb_p_gt = [0.0] * len(rows)
+    contam = [0.0] * len(rows)
+    for f in range(args.folds):
+        tr = [i for i, x in enumerate(folds) if x != f]
+        te = [i for i, x in enumerate(folds) if x == f]
+        if not te:
+            continue
+        # 归一化后再训练/预测：让 NB 和规则臂拿到同样的信息，差只来自「模型 vs 规则」
+        model = NaiveBayes().fit([norm_variants(gt[i])[0] for i in tr],
+                                 [y_true[i] for i in tr])
+        sol_grams: set[str] = set()
+        for j in tr:
+            if y_true[j] == "solicit":
+                sol_grams |= trigrams(norm_variants(gt[j])[0])
+        for i in te:
+            nb_gt[i], p = model.predict(norm_variants(gt[i])[0])
+            nb_p_gt[i] = p
+            nb_ocr[i], _ = model.predict(norm_variants(ocr[i])[0])
+            g = trigrams(norm_variants(gt[i])[0])
+            contam[i] = len(g & sol_grams) / max(1, len(g))
+    pred["nb_gt"] = nb_gt
+    pred["nb_ocr"] = nb_ocr
+    assert "?" not in nb_gt, "有样本没有被任何折覆盖，检查 folds 生成"
+
+    # ---- 主表 ----
+    print("\n=== 四条臂（同一批样本、同一划分）===")
+    notes = {
+        "rule_raw": "关键词基线·无归一（同源语料，不占成绩）",
+        "rule_norm": "关键词基线·有归一",
+        "rule_raw_on_ocr": "关键词基线在 OCR 文本上·无归一",
+        "rule_norm_on_ocr": "关键词基线在 OCR 文本上·有归一",
+        "nb_gt": "NB 在真值文本上（上限）",
+        "nb_ocr": "NB 在 OCR 文本上（端到端）",
+    }
+    metrics = {k: prf(y_true, v) for k, v in pred.items()}
+    for k in ("rule_raw", "rule_norm", "rule_raw_on_ocr", "rule_norm_on_ocr", "nb_gt", "nb_ocr"):
+        show(k, metrics[k], notes[k])
+
+    # ---- 变体子集：这层到底救了多少 ----
+    print("\n=== 变体子集（拆字/谐音/全角，仅 SOLICIT）===")
+    idx_v = [i for i in range(len(rows)) if variant[i] and y_true[i] == "solicit"]
+    idx_n = [i for i in range(len(rows)) if not variant[i] and y_true[i] == "solicit"]
+    print(f"变体 SOLICIT={len(idx_v)}  常规 SOLICIT={len(idx_n)}"
+          f"（变体应占 SOLICIT 的 {len(idx_v)/max(1,len(idx_v)+len(idx_n)):.1%}）")
+    for k in ("rule_raw", "rule_norm", "rule_raw_on_ocr", "rule_norm_on_ocr", "nb_gt", "nb_ocr"):
+        r_v = sum(1 for i in idx_v if pred[k][i] == "solicit") / max(1, len(idx_v))
+        r_n = sum(1 for i in idx_n if pred[k][i] == "solicit") / max(1, len(idx_n))
+        print(f"{k:18s} 变体召回={r_v:.3f}  常规召回={r_n:.3f}  差={r_n - r_v:+.3f}")
+    metrics["_variant_subset"] = {
+        "n_variant": len(idx_v), "n_normal": len(idx_n),
+        "recall": {k: {
+            "variant": sum(1 for i in idx_v if pred[k][i] == "solicit") / max(1, len(idx_v)),
+            "normal": sum(1 for i in idx_n if pred[k][i] == "solicit") / max(1, len(idx_n)),
+        } for k in pred},
+    }
+
+    # ---- 误差归因：NB 掉的分是谁造成的 ----
+    print("\n=== 误差归因（nb_gt 上限 vs nb_ocr 端到端）===")
+    both_ok = [i for i in range(len(rows)) if nb_gt[i] == y_true[i] and nb_ocr[i] == y_true[i]]
+    gt_only = [i for i in range(len(rows)) if nb_gt[i] == y_true[i] and nb_ocr[i] != y_true[i]]
+    ocr_only = [i for i in range(len(rows)) if nb_gt[i] != y_true[i] and nb_ocr[i] == y_true[i]]
+    both_bad = [i for i in range(len(rows)) if nb_gt[i] != y_true[i] and nb_ocr[i] != y_true[i]]
+    print(f"两条都对={len(both_ok)}  只有真值对（OCR 传导损失）={len(gt_only)}  "
+          f"只有 OCR 对（噪声偶然救回）={len(ocr_only)}  两条都错={len(both_bad)}")
+    for tag, lst in (("OCR 传导", gt_only), ("两条都错", both_bad)):
+        for i in lst[:5]:
+            print(f"  [{tag}] {rows[i]['file']} true={y_true[i]} gt_pred={nb_gt[i]} "
+                  f"ocr_pred={nb_ocr[i]} p_sol={nb_p_gt[i]:.3f}")
+            print(f"    gt : {gt[i]}")
+            print(f"    ocr: {ocr[i]}")
+    metrics["_attribution"] = {
+        "both_ok": len(both_ok), "ocr_induced": len(gt_only),
+        "noise_rescued": len(ocr_only), "both_wrong": len(both_bad),
+    }
+
+    # ---- 上下文污染：NB 的 SAFE 误判是不是「这句话在违规对话里也出现过」----
+    print("\n=== 上下文污染诊断（仅 SAFE 样本）===")
+    safe_idx = [i for i in range(len(rows)) if y_true[i] == "safe"]
+    fp = [i for i in safe_idx if nb_gt[i] == "solicit"]
+    tp = [i for i in safe_idx if nb_gt[i] == "safe"]
+    m_fp = st.mean([contam[i] for i in fp]) if fp else 0.0
+    m_tp = st.mean([contam[i] for i in tp]) if tp else 0.0
+    print(f"SAFE 被误判 SOLICIT={len(fp)}/{len(safe_idx)}（假阳率 {len(fp)/max(1,len(safe_idx)):.1%}）")
+    print(f"  误判样本的 3gram 在 SOLICIT 训练集中出现比例：mean={m_fp:.3f}")
+    print(f"  判对样本的同口径比例：                  mean={m_tp:.3f}  差={m_fp - m_tp:+.3f}")
+    print("  读法：若误判组显著更高 → 错判不是「模型没见过」，而是这句话本身在违规对话里出现过；")
+    print("        根因是标注粒度是『整段对话』，句子级的正常话术被上下文染成了违规特征。")
+    for i in fp[:3]:
+        print(f"  [假阳] {rows[i]['file']} contam={contam[i]:.3f} p_sol={nb_p_gt[i]:.3f}")
+        print(f"    gt : {gt[i]}")
+    metrics["_contamination"] = {
+        "safe_n": len(safe_idx), "false_pos": len(fp),
+        "fp_rate": len(fp) / max(1, len(safe_idx)),
+        "contam_fp": m_fp, "contam_correct": m_tp,
+    }
+
+    # ---- 落盘 ----
+    report = {
+        "file": str(path), "tag": args.tag, "samples": len(rows),
+        "folds": args.folds, "seed": args.seed, "fold_sizes": fold_sizes,
+        "metrics": metrics, "attribution": metrics["_attribution"],
+        "contamination": metrics["_contamination"],
+        "per_sample": [
+            {"file": r["file"], "label": y_true[i], "variant": variant[i],
+             "p_solicit_nb": round(nb_p_gt[i], 4),
+             "contam": round(contam[i], 4),
+             "pred": {k: pred[k][i] for k in pred}}
+            for i, r in enumerate(rows)
+        ],
+    }
+    Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"\nout={args.out} bytes={Path(args.out).stat().st_size}")
+
+
+if __name__ == "__main__":
+    main()
