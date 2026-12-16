@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 五道闸只用标准库。不装 torch / faster-whisper / fastapi 是有意的：
+      # 文字通道跨平台可跑，图像与语音通道是 macOS / 大依赖，跑不动也不该让 CI 变慢。
+      # 这条同时是个约束：谁敢在 ci_gates.py 里加第三方 import，这步立刻红。
+      - name: gate-1 规则指纹
+        run: python ci_gates.py --only gate-1
+
+      - name: gate-2 OOF 哈希
+        run: python ci_gates.py --only gate-2
+
+      - name: gate-3 存活率等式（重算）
+        run: python ci_gates.py --only gate-3
+
+      - name: gate-4 零冗余恒等式
+        run: python ci_gates.py --only gate-4
+
+      - name: gate-5 视觉无效闸
+        run: python ci_gates.py --only gate-5
+
+      # 服务能 import（缺 fastapi 时应静默降级，而不是炸在 import 阶段）
+      - name: serve 可导入
+        run: python -c "import serve; print('rules_digest', serve.DIGEST, 'fastapi', serve.HAS_FASTAPI)"
+
+      - name: 汇总
+        run: python ci_gates.py
