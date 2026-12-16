@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+
+# 生成物：由 gen_images.py 重建，不入库
+data/images/
+data/*.wav
+data/*.aiff
+probe.aiff
+probe.wav
