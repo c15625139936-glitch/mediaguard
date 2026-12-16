@@ -3,3 +3,5 @@ pyobjc-framework-Vision>=10.0
 faster-whisper==1.2.1
 torch==2.15.0
 torchvision==0.29.2
+fastapi==0.168.1
+uvicorn==0.58.0
