@@ -186,8 +186,8 @@ def render(messages: list[str], store: str, rng: random.Random,
 def degrade(img: Image.Image, rng: random.Random) -> Image.Image:
     """降质：模拟"用户上传后二次压缩"的截图。"""
     scale = rng.uniform(0.72, 0.9)
-    small = img.resize((int(W * scale), int(H * scale)), Image.BILINEAR)
-    img = small.resize((W, H), Image.BILINEAR)
+    small = img.resize((int(W * scale), int(H * scale)), Image.Resampling.BILINEAR)
+    img = small.resize((W, H), Image.Resampling.BILINEAR)
     img = img.filter(ImageFilter.GaussianBlur(rng.uniform(0.4, 0.9)))
     return img
 

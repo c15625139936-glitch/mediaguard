@@ -1,1 +1,2 @@
-pillow>=10.0
+pillow==13.0.0
+pyobjc-framework-Vision>=10.0
