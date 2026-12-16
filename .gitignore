@@ -8,3 +8,6 @@ data/*.wav
 data/*.aiff
 probe.aiff
 probe.wav
+
+# 生成物：由 gen_audio.py 重建（300 个 wav 约 73MB），只把 manifest 入库
+data/audio/
