@@ -130,6 +130,7 @@ POST /review {"text":"..."}  →  422 {"loc":["query","inp"],"msg":"Field requir
 | **MD-20** | CI 只覆盖文字通道；OCR（macOS Vision）与 ASR（faster-whisper + 权重）无法在 ubuntu runner 上跑 | **承认不覆盖**，写进 workflow 注释；这两条的回归靠本地 `--limit` 冒烟 + 报告入库对比 |
 | **MD-21** | `/metrics` 是进程内内存统计，多 worker 部署时会各算各的 | 留档，生产要换 Prometheus/RED 指标 |
 | **MD-22** | 服务无鉴权、无速率限制 | 留档，公开部署前必须补 |
+| **MD-23** | 闸只覆盖运行时，覆盖不到"提交完整性"——`serve.py` 忘 `git add`，五道闸本地全绿，CI 却在 `import serve` 处红 | 缓解：workflow 里"关键文件可导入"应放**第一步**而不是最后一步；本地闸补一条"关键文件存在且可导入" |
 
 MD-20 是**结构性**的，不是懒：跨平台能力差异应该被声明，而不是被掩盖。真实生产里这三条通道本来就部署在不同机器上（OCR 在 macOS/专用 GPU 机，ASR 在 GPU 机，规则在任意节点）。
 
