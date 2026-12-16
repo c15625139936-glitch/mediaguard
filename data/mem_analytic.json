@@ -1,0 +1,28 @@
+{
+  "param_MB": 9.7,
+  "input_MB": 1.0,
+  "act_per_image_MB": 36.2,
+  "saved_blocks": 362,
+  "rows": [
+    {
+      "bs": 1,
+      "pred_MB": 46.8
+    },
+    {
+      "bs": 8,
+      "pred_MB": 306.9
+    },
+    {
+      "bs": 16,
+      "pred_MB": 604.0
+    },
+    {
+      "bs": 32,
+      "pred_MB": 1198.3
+    },
+    {
+      "bs": 64,
+      "pred_MB": 2386.9
+    }
+  ]
+}
