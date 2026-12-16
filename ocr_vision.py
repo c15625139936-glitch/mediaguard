@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import time
 from pathlib import Path
@@ -111,8 +112,24 @@ def cer(gt: str, hyp: str) -> float:
     return levenshtein(gt, hyp) / max(1, len(gt))
 
 
+# ---- 三档归一化：把"模型认错"和"评估口径错"分开 ----
+# raw     : 原样比较（含空格、标点、换行差异）
+# nospace : 去掉所有空白（OCR 常在换行/词间多插空格）
+# alnum   : 只保留汉字/数字/字母/百分号（去掉标点与空白）
+# 结论：raw 高不代表模型差，先看 alnum 才知道真错字有多少。
+_KEEP = re.compile(r"[\u4e00-\u9fff0-9A-Za-z%]")
+
+
 def no_space(s: str) -> str:
     return "".join(s.split())
+
+
+def alnum_only(s: str) -> str:
+    return "".join(_KEEP.findall(s))
+
+
+def norm(s: str, mode: str) -> str:
+    return s if mode == "raw" else (no_space(s) if mode == "nospace" else alnum_only(s))
 
 
 # ---------------- 主流程 ----------------
@@ -133,14 +150,22 @@ def main() -> None:
 
     rows = []
     for line in manifest.read_text(encoding="utf-8").splitlines()[1:]:
-        name, label, text = line.split("\t", 2)
-        rows.append((name, label, text))
+        parts = line.split("\t")
+        if len(parts) < 4:
+            raise SystemExit(
+                "manifest 还是旧的 3 列格式（缺店名），先重跑一次 gen_images.py"
+            )
+        name, label, store, text = parts[0], parts[1], parts[2], parts[3]
+        # 店名画在图顶栏，OCR 必然读到，所以它是真值的一部分。
+        # 早期版本漏了它，导致 CER 虚高——这是"假红"，不是模型错。
+        rows.append((name, label, f"{store} {text}"))
     if args.limit:
         rows = rows[: args.limit]
 
     langs = [s.strip() for s in args.langs.split(",") if s.strip()]
     out_path = data / f"ocr_{args.level}.jsonl"
-    records, times, cers, cers_ns = [], [], [], []
+    records, times = [], []
+    bucket = {"raw": [], "nospace": [], "alnum": []}
 
     for i, (name, label, gt) in enumerate(rows, 1):
         img = data / "images" / name
@@ -148,14 +173,16 @@ def main() -> None:
         hyp = ocr_once(Vision, NSURL, img, args.level, langs)
         ms = (time.perf_counter() - t0) * 1000.0
 
-        c1 = cer(gt, hyp)
-        c2 = cer(no_space(gt), no_space(hyp))
+        m = {k: cer(norm(gt, k), norm(hyp, k)) for k in bucket}
         times.append(ms)
-        cers.append(c1)
-        cers_ns.append(c2)
+        for k in bucket:
+            bucket[k].append(m[k])
         records.append({
             "file": name, "label": label, "gt": gt, "ocr": hyp,
-            "cer": round(c1, 4), "cer_nospace": round(c2, 4), "ms": round(ms, 1),
+            "cer_raw": round(m["raw"], 4),
+            "cer_nospace": round(m["nospace"], 4),
+            "cer_alnum": round(m["alnum"], 4),
+            "ms": round(ms, 1),
         })
         if i % 25 == 0:
             print(f"  ... {i}/{len(rows)}", flush=True)
@@ -167,21 +194,22 @@ def main() -> None:
 
     times_sorted = sorted(times)
     p95 = times_sorted[min(len(times_sorted) - 1, int(len(times_sorted) * 0.95))]
-    exact = sum(1 for r in records if r["cer"] == 0) / len(records)
+    exact_alnum = sum(1 for r in records if r["cer_alnum"] == 0) / len(records)
+    warm = times[1:] or times          # 去掉第一张（含框架/模型加载）
 
     print(f"level={args.level} langs={args.langs} images={len(records)}")
-    print(f"cer_mean={statistics.mean(cers):.4f} "
-          f"cer_median={statistics.median(cers):.4f} "
-          f"cer_mean_nospace={statistics.mean(cers_ns):.4f}")
-    print(f"exact_match={exact:.2%}")
-    print(f"ms_median={statistics.median(times):.1f} ms_p95={p95:.1f} "
-          f"ms_total={sum(times)/1000:.1f}s")
+    print(f"cer_raw={statistics.mean(bucket['raw']):.4f} "
+          f"cer_nospace={statistics.mean(bucket['nospace']):.4f} "
+          f"cer_alnum={statistics.mean(bucket['alnum']):.4f}   <- 真错字看这个")
+    print(f"exact_match_alnum={exact_alnum:.2%}")
+    print(f"ms_median={statistics.median(warm):.1f} (warm) "
+          f"ms_p95={p95:.1f} ms_first={times[0]:.1f} ms_total={sum(times)/1000:.1f}s")
     print(f"out={out_path} lines={len(records)}")
 
-    worst = sorted(records, key=lambda r: -r["cer"])[:5]
+    worst = sorted(records, key=lambda r: -r["cer_alnum"])[:5]
     print("worst 5:")
     for r in worst:
-        print(f"  cer={r['cer']:.3f} {r['file']}")
+        print(f"  cer_alnum={r['cer_alnum']:.3f} cer_raw={r['cer_raw']:.3f} {r['file']}")
         print(f"    gt : {r['gt']}")
         print(f"    ocr: {r['ocr']}")
 

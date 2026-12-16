@@ -214,7 +214,8 @@ def main() -> None:
     font_body, font_name = load_font(27)
     font_head, _ = load_font(31)
 
-    manifest = ["filename\tlabel\ttext"]
+    # 4 列：店名是画在图上的真实内容，OCR 一定会读到，所以它也是真值的一部分
+    manifest = ["filename\tlabel\tstore\ttext"]
     plan = [("safe", args.n_safe), ("solicit", args.n_solicit)]
     sizes: list[int] = []
 
@@ -228,7 +229,7 @@ def main() -> None:
             name = f"{label}_{i:04d}.png"
             img.save(img_dir / name, format="PNG", optimize=True)
             sizes.append((img_dir / name).stat().st_size)
-            manifest.append(f"{name}\t{label}\t{' '.join(msgs)}")
+            manifest.append(f"{name}\t{label}\t{store}\t{' '.join(msgs)}")
 
     (out / "manifest.tsv").write_text("\n".join(manifest) + "\n", encoding="utf-8")
 
